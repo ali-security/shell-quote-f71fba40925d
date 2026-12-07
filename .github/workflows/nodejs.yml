@@ -1,10 +1,23 @@
 name: Node CI
 
-on: [push, pull_request]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'tape test file glob(s) to run instead of the full suite'
+        required: false
+        default: ''
+        type: string
+
+# resolve dependencies as they were at the 1.8.2 release (2024-11-27): today's registry serves
+# npm 12 (refuses evalmd's git dependency) and dependency majors that dropped old node
+env:
+  NPM_CONFIG_REGISTRY: https://:2024-11-27T21%3A33%3A37.690000Z@time-machines-npm.sealsecurity.io/
 
 jobs:
   matrix:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       latest: ${{ steps.set-matrix.outputs.requireds }}
       nonlatest: ${{ steps.set-matrix.outputs.optionals }}
@@ -35,9 +48,23 @@ jobs:
             node-version: '0.8'
 
     runs-on: ${{matrix.os}}
+    timeout-minutes: 30
+    # node 8/9 cannot complete the TLS handshake with the time-machine registry
+    # (EPROTO tls12_check_peer_sigalg), so those legs resolve from the live registry
+    env:
+      NPM_CONFIG_REGISTRY: ${{ (matrix.node-version == '8' || matrix.node-version == '9') && 'https://registry.npmjs.org/' || 'https://:2024-11-27T21%3A33%3A37.690000Z@time-machines-npm.sealsecurity.io/' }}
 
     steps:
     - uses: actions/checkout@v3
+
+    # setup-node serves node < 6 on Windows as a bare node.exe (no npm), and the npm 3/4 bundled with
+    # node 6/7 fails to self-upgrade on Windows (ENOENT renaming .staging/@iarna/cli); on those legs
+    # install the dependencies with the runner's preinstalled node/npm before switching node versions
+    - name: npm install (runner node; legs without a working npm)
+      run: npm install
+      env:
+        NPM_CONFIG_STRICT_SSL: false
+      if: matrix.os == 'windows-latest' && contains(fromJSON('["0.9", "0.10", "0.11", "0.12", "5", "6", "7"]'), matrix.node-version)
 
     - name: install rosetta
       run: softwareupdate --install-rosetta --agree-to-license
@@ -60,21 +87,18 @@ jobs:
       run: npm install -g npm@6
       env:
         NPM_CONFIG_STRICT_SSL: false
-      if: matrix.os == 'windows-latest' && matrix.node-version >= 6 && matrix.node-version <= 9
-      continue-on-error: true
+      if: matrix.os == 'windows-latest' && matrix.node-version >= 8 && matrix.node-version <= 9
 
     - run: npm install
       env:
         NPM_CONFIG_STRICT_SSL: false
-      if: matrix.os == 'windows-latest'
+      if: matrix.os == 'windows-latest' && !contains(fromJSON('["0.9", "0.10", "0.11", "0.12", "5", "6", "7"]'), matrix.node-version)
 
-    - run: ./node_modules/.bin/tape 'test/**/*.js'
-    - uses: codecov/codecov-action@v3
+    - run: ./node_modules/.bin/tape ${{ inputs.test-filter || '''test/**/*.js''' }}
 
   nonlatest:
     needs: [matrix, latest]
     name: 'non-latest majors'
-    continue-on-error: true
     if: ${{ needs.matrix.outputs.nonlatest != '[]' && (!github.head_ref || !startsWith(github.head_ref, 'renovate')) }}
     strategy:
       fail-fast: false
@@ -86,9 +110,23 @@ jobs:
             node-version: '0.8'
 
     runs-on: ${{matrix.os}}
+    timeout-minutes: 30
+    # node 8/9 cannot complete the TLS handshake with the time-machine registry
+    # (EPROTO tls12_check_peer_sigalg), so those legs resolve from the live registry
+    env:
+      NPM_CONFIG_REGISTRY: ${{ (matrix.node-version == '8' || matrix.node-version == '9') && 'https://registry.npmjs.org/' || 'https://:2024-11-27T21%3A33%3A37.690000Z@time-machines-npm.sealsecurity.io/' }}
 
     steps:
     - uses: actions/checkout@v3
+
+    # setup-node serves node < 6 on Windows as a bare node.exe (no npm), and the npm 3/4 bundled with
+    # node 6/7 fails to self-upgrade on Windows (ENOENT renaming .staging/@iarna/cli); on those legs
+    # install the dependencies with the runner's preinstalled node/npm before switching node versions
+    - name: npm install (runner node; legs without a working npm)
+      run: npm install
+      env:
+        NPM_CONFIG_STRICT_SSL: false
+      if: matrix.os == 'windows-latest' && contains(fromJSON('["0.9", "0.10", "0.11", "0.12", "5", "6", "7"]'), matrix.node-version)
 
     - uses: ljharb/actions/node/install@main
       name: 'nvm install ${{ matrix.node-version }} && npm install'
@@ -106,14 +144,69 @@ jobs:
     - run: npm install
       env:
         NPM_CONFIG_STRICT_SSL: false
-      if: matrix.os == 'windows-latest'
+      if: matrix.os == 'windows-latest' && !contains(fromJSON('["0.9", "0.10", "0.11", "0.12", "5", "6", "7"]'), matrix.node-version)
 
-    - run: ./node_modules/.bin/tape 'test/**/*.js'
-    - uses: codecov/codecov-action@v3
+    - run: ./node_modules/.bin/tape ${{ inputs.test-filter || '''test/**/*.js''' }}
 
   node:
     name: 'node majors, windows/mac'
     needs: [latest, nonlatest]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - run: 'echo tests completed'
+
+  pack:
+    name: 'test and pack (linux, node 23)'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '23.3.0'
+    - run: npm install
+    - run: ./node_modules/.bin/tape ${{ inputs.test-filter || '''test/**/*.js''' }}
+    - run: npm pack
+    - uses: actions/upload-artifact@v4
+      with:
+        name: shell-quote-tgz
+        path: shell-quote-*.tgz
+        if-no-files-found: error
+
+  node-0_4:
+    name: 'node 0.4 (linux, built from source on centos:7)'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '23.3.0'
+    # npm cannot run on node 0.4 (TLS 1.0 only); install deps on a modern node and reuse node_modules
+    - run: npm install
+    - uses: actions/cache@v4
+      id: node04-cache
+      with:
+        path: ~/node04
+        key: node-v0.4.12-centos7-${{ runner.os }}-${{ runner.arch }}
+    - name: build node v0.4.12 from source (no prebuilt binary exists)
+      if: steps.node04-cache.outputs.cache-hit != 'true'
+      run: |
+        mkdir -p "$HOME/node04"
+        docker run --rm -v "$HOME/node04:/out" centos:7 bash -ec '
+          sed -i "s|^mirrorlist|#mirrorlist|g" /etc/yum.repos.d/CentOS-*.repo
+          sed -i "s|^#baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|g" /etc/yum.repos.d/CentOS-*.repo
+          yum install -y -q gcc gcc-c++ make python2 openssl-devel
+          curl -fsSL https://nodejs.org/dist/v0.4.12/node-v0.4.12.tar.gz | tar xz -C /tmp
+          cd /tmp/node-v0.4.12 && ./configure --prefix=/out && make -j"$(nproc)" && make install
+          /out/bin/node -v'
+    # tape@5's CLI bin uses ES5 reserved-word keys that V8 3.1 rejects, but its library runs on 0.4:
+    # require every test file into one process so tape prints a single aggregate summary
+    - name: run tests on node v0.4.12
+      run: |
+        docker run --rm -v "$HOME/node04:/node04" -v "$PWD:/src" -w /src centos:7 bash -ec '
+          /node04/bin/node -v
+          for f in ${{ inputs.test-filter || 'test/*.js' }}; do echo "require(\"/src/$f\");"; done > /tmp/run04.js
+          cat /tmp/run04.js
+          /node04/bin/node /tmp/run04.js'
